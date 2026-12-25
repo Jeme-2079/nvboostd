@@ -1,0 +1,38 @@
+name: Benchmark Report
+description: Share nvboostd probe/bench measurements for your NVIDIA GPU and driver
+title: "[Bench] <GPU Model> — <Driver Version> — <Distro>"
+labels: ["benchmark"]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, Laptop/Desktop & Display
+      placeholder: "e.g. RTX 4060 Laptop (MUX or Hybrid/Optimus), 2560x1600@165Hz"
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: Driver, Kernel & Compositor
+      placeholder: "e.g. nvidia-open 620.85.02, Linux 7.4, Hyprland / KWin / Mutter"
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: Output of `nvboostd probe`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: bench
+    attributes:
+      label: Output of `sudo nvboostd bench --duration 3`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Real-world feel, blinks (#1391), audio drops (#1248), or power notes
+      placeholder: "Did gpu-clock or gpu+mem feel smoother? Any screen blink or PipeWire pop?"

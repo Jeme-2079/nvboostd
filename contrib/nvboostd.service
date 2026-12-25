@@ -1,0 +1,52 @@
+[Unit]
+Description=nvboostd — Event-driven NVIDIA GSP/PowerMizer pre-boost daemon
+After=nvidia-persistenced.service tuned.service multi-user.target
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nvboostd daemon --config /etc/nvboostd.conf
+Restart=on-failure
+RestartSec=2
+
+# Socket directory: root:wheel 0751 lets wheel hit nvboostd.sock (0660)
+# and nvboostd-evdev (group input) traverse to boost.sock (0660 root:input).
+Group=wheel
+RuntimeDirectory=nvboostd
+RuntimeDirectoryMode=0751
+UMask=0027
+
+# Hardening (keeps /proc/driver/nvidia readable for NVML)
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run/nvboostd
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @reboot @swap @clock @cpu-emulation @debug @module @obsolete @raw-io @resources
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_FOWNER
+DevicePolicy=closed
+DeviceAllow=char-nvidia rw
+DeviceAllow=char-nvidiactl rw
+DeviceAllow=char-nvidia-modeset rw
+DeviceAllow=char-nvidia-uvm rw
+DeviceAllow=char-nvidia-caps r
+DeviceAllow=char-drm rw
+
+[Install]
+WantedBy=multi-user.target

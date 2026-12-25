@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.log
+*.sock
+*.backup-*
+.DS_Store

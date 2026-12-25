@@ -1,0 +1,41 @@
+[Unit]
+Description=nvboostd isolated evdev input sensor (keeps user session out of input group)
+After=nvboostd.service
+Wants=nvboostd.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=input
+ExecStart=/usr/local/bin/nvboostd sensor --no-hyprland --socket /run/nvboostd/boost.sock
+Restart=on-failure
+RestartSec=3
+
+# Strictly isolated: read-only /dev/input/event*, write-only AF_UNIX boost socket.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @debug @module @obsolete @raw-io
+CapabilityBoundingSet=
+DevicePolicy=closed
+DeviceAllow=char-input r
+
+[Install]
+WantedBy=multi-user.target

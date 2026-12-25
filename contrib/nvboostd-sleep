@@ -1,0 +1,11 @@
+#!/bin/sh
+# Optional systemd sleep hook (/usr/lib/systemd/system-sleep/nvboostd).
+# Note: nvboostd also detects suspend/resume automatically via CLOCK_BOOTTIME delta.
+case "$1" in
+  pre)
+    /usr/local/bin/nvboostd ctl sleep >/dev/null 2>&1 || true
+    ;;
+  post)
+    /usr/local/bin/nvboostd ctl wake >/dev/null 2>&1 || true
+    ;;
+esac

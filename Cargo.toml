@@ -1,0 +1,12 @@
+[package]
+name = "nvboostd"
+version = "0.2.0"
+edition = "2021"
+description = "Event-driven NVIDIA GSP/PowerMizer pre-boost daemon to eliminate idle wake-up and scroll stutter on Linux Wayland"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = "symbols"
+panic = "abort"
