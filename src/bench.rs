@@ -156,7 +156,7 @@ pub fn monitor(
     let nvml = Nvml::open().map_err(|e| e.to_string())?;
     let dev = select_dev(&nvml, gpu_index, gpu_pci)?;
     let pci_bdf = nvml.pci_info(dev).map(|i| i.sysfs_bdf());
-    println!("elapsed_ms,pstate,gr_mhz,mem_mhz,power_w,temp_c,util_gpu,util_mem,pcie_gen,powermizer");
+    println!("elapsed_ms,pstate,gr_mhz,mem_mhz,vid_mhz,power_w,temp_c,util_gpu,util_mem,util_dec,pcie_gen,powermizer");
     let start = Instant::now();
     let mut n = 0u64;
     loop {
@@ -166,20 +166,22 @@ pub fn monitor(
             .map(sysinfo::is_pci_suspended)
             .unwrap_or(false)
         {
-            println!("{ms},D3cold,0,0,0.00,?,0,0,off,?");
+            println!("{ms},D3cold,0,0,0,0.00,?,0,0,0,off,?");
         } else {
             let tel = nvml.telemetry(dev);
             println!(
-                "{ms},P{},{},{},{},{},{},{},{},{}",
+                "{ms},P{},{},{},{},{},{},{},{},{},{},{}",
                 tel.pstate.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
                 tel.graphics_mhz.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
                 tel.mem_mhz.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                tel.video_mhz.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
                 tel.power_mw
                     .map(|v| format!("{:.2}", v as f64 / 1000.0))
                     .unwrap_or_else(|| "?".into()),
                 tel.temp_c.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
                 tel.gpu_util.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
                 tel.mem_util.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                tel.dec_util.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
                 tel.pcie_gen.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
                 tel.powermizer_current
                     .and_then(PowerMizerMode::from_u32)

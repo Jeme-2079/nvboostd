@@ -23,12 +23,30 @@ boost_socket_group = input
 #   combo          -> PowerMizer + graphics floor
 mode = auto
 idle_powermizer = adaptive
+# Cleanest zero-lock option (pair with `mode = powermizer`): holds native
+# `prefer-max-perf` continuously on AC with zero clock locks, zero NVDEC clamp,
+# and zero workload detectors; drops to `idle_powermizer` on battery/quiet/sleep.
+powermizer_sticky = false
+# Optional walk-away timeout (ms) when `powermizer_sticky = true` (`0` = always on AC).
+# Leave keepalive_* = 0 for a pure input-idle rule (driver scales movies/games itself).
+powermizer_idle_ms = 0
+keepalive_gpu_pct = 0
+keepalive_dec_pct = 0
 
 # Clock bounds: `auto` (or 0) queries the active GPU's VBIOS supported clock table.
 gpu_min_mhz = 900
 gpu_max_mhz = auto
 mem_min_mhz = auto
 mem_max_mhz = auto
+
+# When using `mem-clock`, `gpu+mem`, or `powermizer+mem`: set `true` to hold VRAM
+# locked ONCE while active on AC (stops repeated mclk transition stalls & audio
+# glitches from open-gpu-kernel-modules#1248). Unlocks on battery/quiet/sleep.
+mem_sticky = false
+# When `mem_sticky = true`, pin desktop VRAM flat (`mem_min..mem_min`) to stop
+# needless `P3 <-> P0` (`5501 <-> 7001 MHz`) overshoot during light scrolling.
+# All pause states (games, heavy NVDEC video, battery, quiet, sleep) unlock VRAM.
+mem_flat_desktop = false
 
 # Hysteresis & anti-thrash timing (ms).
 hold_ms = 6000
@@ -42,11 +60,18 @@ rtd3_aware = true
 on_battery = pause
 battery_hold_ms = 600
 
-# Auto 3D game passthrough (skipped automatically if GPU is runtime-suspended).
+# Auto 3D game passthrough (skipped if runtime-suspended).
 game_util_threshold = 75
 game_enter_ms = 3000
 game_exit_threshold = 30
 game_exit_ms = 2500
 game_check_ms = 2000
+
+# Separate fast NVDEC video decode passthrough (unlocks within <=250 ms on play
+# and holds 15 s across brief pauses so resuming 8K video never flickers).
+dec_util_threshold = 70
+dec_enter_ms = 0
+dec_exit_ms = 15000
+dec_check_ms = 250
 
 ignore_conflicts = false

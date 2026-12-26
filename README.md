@@ -85,7 +85,7 @@ flowchart LR
 | **`powermizer`** (`PREFER_MAX_PERF`) | `1492 MHz / 7001 MHz / Gen4` | `9.03–10.80 W / 47°C` | `18.52 ms` call; **`400–800 ms`** async ramp from `P8` |
 | **`mem-clock`** (`5501–7001`) | `300–360 MHz / 5501 MHz / Gen4` | `7.64–7.84 W / 46°C` | `29.73 ms` call; `~100–200 ms` ramp |
 | **`gpu-clock`** (`900–auto`) | `900–1095 MHz / 5501 MHz / Gen4` | `7.43–8.52 W / 46°C` | **`16.55 ms` call**; safest default (may relax to `P5/810`) |
-| **`gpu+mem`** (`900–auto` + `auto`) | **`900 MHz / 5501 MHz / Gen4`** | **`7.67–8.01 W / 46°C`** | `67.5 ms` worker call; **zero mid-session VRAM drift** |
+| **`gpu+mem`** (`900–auto` + `auto`, `mem_sticky=true`, `mem_flat_desktop=true`) | **`900 MHz / 5501 MHz / Gen4`** | **`7.02–7.60 W / 44–46°C`** | **`p50=7.6–8.7 ms`**; zero `405↔5501` or `5501↔7001` desktop jumps (auto `5501–7001` in games) |
 
 Live efficiency & hardening (`v0.2.0`):
 - **Coalescing:** `442` input/compositor events → **`1`** NVML boost (`0` suppressed bounces).
@@ -217,8 +217,9 @@ Tests `powermizer`, `mem-clock`, `gpu-clock`, and `gpu+mem`, printing NVML call 
 | `nvboostd ctl <cmd>` | Control/inspect daemon: `status`, `ping`, `boost`, `keepalive [MS]`, `game-on/off`, `pause/resume`, `sleep/wake` |
 
 ### Choosing Your Mode (`/etc/nvboostd.conf`)
-- **`mode = gpu-clock`** — safest universal default; fastest NVML call (`~16–21 ms`) with zero `SetMemoryLockedClocks` requirement.
-- **`mode = gpu+mem`** — pins both graphics and VRAM (`5501–7001 MHz` + `Gen4`) across the boost window so light reading never drifts back to `P5 / 810 MHz`. Watch for brief monitor blinks (`#1391`) or audio pops (`#1248`) on GPUs sensitive to `mclk` switches.
+- **`mode = powermizer` + `powermizer_sticky = true` + `powermizer_idle_ms = 300000`** *(recommended on AC)* — **zero clock locks**, **zero NVDEC clamp**, **zero utilization polling**. Holds native `PREFER_MAX_PERF` (`P0 | 1492–2100 MHz | 7001 MHz | Gen4`) while keyboard/mouse/trackpad are active; after 5 min with no input (or immediately on battery, quiet/low-power, sleep, RTD3, pause, or exit), drops to `adaptive` so the GPU rests in `P8` or scales itself for movies/games.
+- **`mode = gpu-clock`** — safest event-boosted lower-power option; fastest standalone NVML call (`~10–21 ms`) with zero `SetMemoryLockedClocks` requirement.
+- **`mode = gpu+mem` + `mem_sticky = true` + `mem_flat_desktop = true`** — pins desktop VRAM flat at `mem_min..mem_min` (e.g. `5501–5501 MHz` + `Gen4`) on AC (`p50 = 7.6–8.7 ms`), stopping both `405 ↔ 5501` wake stalls and needless `P3 ↔ P0` (`5501 ↔ 7001 MHz`) scroll overshoot (`~4 W` cooler than `P0`). Automatically **unlocks both GPU and VRAM completely** (`mem_locked=off`) during 3D games (`game_util_threshold = 75`), heavy 8K video decode (`dec_util_threshold = 70`, `≤250 ms` enter, `15 s` pause hold), `ctl game-on`, battery, sleep, quiet/low-power, RTD3, pause, or exit.
 - **`mode = powermizer`** — toggles `ADAPTIVE ↔ PREFER_MAX_PERF` cleanly alongside an existing graphics clock floor daemon.
 - **`gpu_max_mhz` / `mem_min_mhz` / `mem_max_mhz = auto`** — auto-detected from your GPU's VBIOS table.
 - **`hold_ms = 6000` / `release_cooldown_ms = 300`** — tuned so brief reading pauses never trigger a wake delay while guarding against rapid thrashing.

@@ -1,6 +1,6 @@
 [Unit]
 Description=nvboostd — Event-driven NVIDIA GSP/PowerMizer pre-boost daemon
-After=nvidia-persistenced.service tuned.service multi-user.target
+After=nvidia-persistenced.service tuned.service
 Wants=nvidia-persistenced.service
 
 [Service]

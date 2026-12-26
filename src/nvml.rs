@@ -26,6 +26,7 @@ pub const NVML_ERROR_NO_PERMISSION: NvmlReturn = 4;
 
 pub const NVML_CLOCK_GRAPHICS: c_uint = 0;
 pub const NVML_CLOCK_MEM: c_uint = 2;
+pub const NVML_CLOCK_VIDEO: c_uint = 3;
 
 pub const NVML_TEMPERATURE_GPU: c_uint = 0;
 
@@ -132,10 +133,12 @@ pub struct GpuTelemetry {
     pub pstate: Option<u32>,
     pub graphics_mhz: Option<u32>,
     pub mem_mhz: Option<u32>,
+    pub video_mhz: Option<u32>,
     pub power_mw: Option<u32>,
     pub temp_c: Option<u32>,
     pub gpu_util: Option<u32>,
     pub mem_util: Option<u32>,
+    pub dec_util: Option<u32>,
     pub pcie_gen: Option<u32>,
     pub pcie_max_gen: Option<u32>,
     pub pcie_width: Option<u32>,
@@ -190,6 +193,8 @@ type FnDevGetU32 = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn;
 type FnDevGetClock = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
 type FnDevGetTemp = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn;
 type FnDevGetUtil = unsafe extern "C" fn(NvmlDevice, *mut Utilization) -> NvmlReturn;
+type FnDevGetDecUtil =
+    unsafe extern "C" fn(NvmlDevice, *mut c_uint, *mut c_uint) -> NvmlReturn;
 type FnDevPowerMizer = unsafe extern "C" fn(NvmlDevice, *mut PowerMizerModesV1) -> NvmlReturn;
 type FnDevLockClocks = unsafe extern "C" fn(NvmlDevice, c_uint, c_uint) -> NvmlReturn;
 type FnDevResetClocks = unsafe extern "C" fn(NvmlDevice) -> NvmlReturn;
@@ -239,6 +244,7 @@ pub struct Nvml {
     fn_get_power: Option<FnDevGetU32>,
     fn_get_temp: Option<FnDevGetTemp>,
     fn_get_util: Option<FnDevGetUtil>,
+    fn_get_dec_util: Option<FnDevGetDecUtil>,
     fn_get_pcie_gen: Option<FnDevGetU32>,
     fn_get_pcie_max_gen: Option<FnDevGetU32>,
     fn_get_pcie_width: Option<FnDevGetU32>,
@@ -326,6 +332,7 @@ impl Nvml {
             fn_get_power: unsafe { load_opt_sym(handle, "nvmlDeviceGetPowerUsage") },
             fn_get_temp: unsafe { load_opt_sym(handle, "nvmlDeviceGetTemperature") },
             fn_get_util: unsafe { load_opt_sym(handle, "nvmlDeviceGetUtilizationRates") },
+            fn_get_dec_util: unsafe { load_opt_sym(handle, "nvmlDeviceGetDecoderUtilization") },
             fn_get_pcie_gen: unsafe { load_opt_sym(handle, "nvmlDeviceGetCurrPcieLinkGeneration") },
             fn_get_pcie_max_gen: unsafe {
                 load_opt_sym(handle, "nvmlDeviceGetMaxPcieLinkGeneration")
@@ -570,6 +577,17 @@ impl Nvml {
         }
     }
 
+    pub fn decoder_util(&self, dev: NvmlDevice) -> Option<u32> {
+        let f = self.fn_get_dec_util?;
+        let mut util: c_uint = 0;
+        let mut period_us: c_uint = 0;
+        if unsafe { f(dev, &mut util, &mut period_us) } == NVML_SUCCESS {
+            Some(util)
+        } else {
+            None
+        }
+    }
+
     pub fn telemetry(&self, dev: NvmlDevice) -> GpuTelemetry {
         let read_u32 = |f: Option<FnDevGetU32>| -> Option<u32> {
             let f = f?;
@@ -611,10 +629,12 @@ impl Nvml {
             pstate: read_u32(self.fn_get_pstate),
             graphics_mhz: read_clk(NVML_CLOCK_GRAPHICS),
             mem_mhz: read_clk(NVML_CLOCK_MEM),
+            video_mhz: read_clk(NVML_CLOCK_VIDEO),
             power_mw: read_u32(self.fn_get_power),
             temp_c,
             gpu_util: util.map(|u| u.gpu),
             mem_util: util.map(|u| u.memory),
+            dec_util: self.decoder_util(dev),
             pcie_gen: read_u32(self.fn_get_pcie_gen),
             pcie_max_gen: read_u32(self.fn_get_pcie_max_gen),
             pcie_width: read_u32(self.fn_get_pcie_width),

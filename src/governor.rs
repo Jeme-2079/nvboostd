@@ -43,6 +43,26 @@ pub enum State {
     Paused(PauseReason),
 }
 
+/// Desired VRAM lock mode when `mem_sticky = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickyMemTarget {
+    Off,
+    /// Flat desktop lock (`mem_min..mem_min`) — prevents needless `P3 <-> P0` (`5501 <-> 7001`) overshoot.
+    Flat,
+    /// Full high-bandwidth lock (`mem_min..mem_max`) — gaming / heavy 3D load.
+    Full,
+}
+
+impl StickyMemTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Flat => "flat",
+            Self::Full => "full",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Governor {
     state: State,
@@ -56,10 +76,14 @@ pub struct Governor {
     runtime_suspended: bool,
     game_explicit: bool,
     game_auto: bool,
+    dec_auto: bool,
     on_ac: Option<bool>,
     powersave_profile: bool,
     high_util_since_ms: Option<u64>,
     low_util_since_ms: Option<u64>,
+    high_dec_since_ms: Option<u64>,
+    low_dec_since_ms: Option<u64>,
+    last_activity_ms: u64,
     pub boosts_applied: u64,
     pub boosts_coalesced: u64,
     pub releases_applied: u64,
@@ -80,10 +104,14 @@ impl Governor {
             runtime_suspended: false,
             game_explicit: false,
             game_auto: false,
+            dec_auto: false,
             on_ac: Some(true),
             powersave_profile: false,
             high_util_since_ms: None,
             low_util_since_ms: None,
+            high_dec_since_ms: None,
+            low_dec_since_ms: None,
+            last_activity_ms: 0,
             boosts_applied: 0,
             boosts_coalesced: 0,
             releases_applied: 0,
@@ -93,6 +121,51 @@ impl Governor {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// Target sticky VRAM state for the current governor state.
+    /// Any pause state (battery, quiet, sleep, manual, RTD3, game, or heavy NVDEC)
+    /// fully unlocks VRAM (`Off`) so GSP-RM has unconstrained control — avoids
+    /// `SetMemoryLockedClocks` flickering/stutter during 8K NVDEC playback.
+    pub fn sticky_mem_target(&self, cfg: &Config) -> StickyMemTarget {
+        match self.state {
+            State::Idle | State::Boosted => {
+                if cfg.mem_flat_desktop {
+                    StickyMemTarget::Flat
+                } else {
+                    StickyMemTarget::Full
+                }
+            }
+            State::Paused(_) => StickyMemTarget::Off,
+        }
+    }
+
+    pub fn mark_active(&mut self, now_ms: u64) {
+        self.last_activity_ms = now_ms;
+    }
+
+    /// Whether `powermizer_sticky` should hold `PREFER_MAX_PERF` in this state.
+    /// Kept active across desktop, games, and movies; drops back to `adaptive`
+    /// on battery, quiet/low-power, sleep, resume guard, RTD3, pause, or after
+    /// `powermizer_idle_ms` with no input and idle GPU/NVDEC.
+    pub fn sticky_powermizer_max(&self, now_ms: u64, cfg: &Config) -> bool {
+        let state_ok = matches!(
+            self.state,
+            State::Idle
+                | State::Boosted
+                | State::Paused(PauseReason::GameExplicit | PauseReason::GameAuto)
+        );
+        if !state_ok {
+            return false;
+        }
+        if matches!(
+            self.state,
+            State::Paused(PauseReason::GameExplicit | PauseReason::GameAuto)
+        ) {
+            return true;
+        }
+        cfg.powermizer_idle_ms == 0
+            || now_ms.saturating_sub(self.last_activity_ms) < cfg.powermizer_idle_ms
     }
 
     pub fn set_environment(
@@ -128,17 +201,18 @@ impl Governor {
     pub fn on_wake(&mut self, now_ms: u64, cfg: &Config) -> Action {
         self.sleeping = false;
         self.pending_boost = false;
+        self.last_activity_ms = now_ms;
         self.resume_guard_until_ms = Some(now_ms.saturating_add(cfg.resume_guard_ms));
         self.reconcile(now_ms, cfg)
     }
 
-    pub fn on_gpu_util(&mut self, now_ms: u64, util_pct: u32, cfg: &Config) -> Action {
+    pub fn on_gpu_util(&mut self, now_ms: u64, gpu_util_pct: u32, cfg: &Config) -> Action {
         if cfg.game_util_threshold == 0 || cfg.game_check_ms == 0 {
             return Action::None;
         }
         if !self.game_auto {
             self.low_util_since_ms = None;
-            if util_pct >= cfg.game_util_threshold {
+            if gpu_util_pct >= cfg.game_util_threshold {
                 let since = *self.high_util_since_ms.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= cfg.game_enter_ms {
                     self.game_auto = true;
@@ -150,7 +224,7 @@ impl Governor {
             }
         } else {
             self.high_util_since_ms = None;
-            if util_pct < cfg.game_exit_threshold {
+            if gpu_util_pct < cfg.game_exit_threshold {
                 let since = *self.low_util_since_ms.get_or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= cfg.game_exit_ms {
                     self.game_auto = false;
@@ -159,6 +233,38 @@ impl Governor {
                 }
             } else {
                 self.low_util_since_ms = None;
+            }
+        }
+        Action::None
+    }
+
+    pub fn on_dec_util(&mut self, now_ms: u64, dec_util_pct: u32, cfg: &Config) -> Action {
+        if cfg.dec_util_threshold == 0 || cfg.dec_check_ms == 0 {
+            return Action::None;
+        }
+        if !self.dec_auto {
+            self.low_dec_since_ms = None;
+            if dec_util_pct >= cfg.dec_util_threshold {
+                let since = *self.high_dec_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= cfg.dec_enter_ms {
+                    self.dec_auto = true;
+                    self.high_dec_since_ms = None;
+                    return self.reconcile(now_ms, cfg);
+                }
+            } else {
+                self.high_dec_since_ms = None;
+            }
+        } else {
+            self.high_dec_since_ms = None;
+            if dec_util_pct < cfg.game_exit_threshold {
+                let since = *self.low_dec_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= cfg.dec_exit_ms {
+                    self.dec_auto = false;
+                    self.low_dec_since_ms = None;
+                    return self.reconcile(now_ms, cfg);
+                }
+            } else {
+                self.low_dec_since_ms = None;
             }
         }
         Action::None
@@ -196,7 +302,7 @@ impl Governor {
         if self.game_explicit {
             return Some(PauseReason::GameExplicit);
         }
-        if self.game_auto {
+        if self.game_auto || self.dec_auto {
             return Some(PauseReason::GameAuto);
         }
         None
@@ -230,6 +336,7 @@ impl Governor {
     }
 
     pub fn on_boost(&mut self, now_ms: u64, custom_hold_ms: Option<u64>, cfg: &Config) -> Action {
+        self.last_activity_ms = now_ms;
         let _ = self.reconcile(now_ms, cfg);
         if matches!(self.state, State::Paused(_)) {
             self.boosts_suppressed += 1;
@@ -343,6 +450,10 @@ mod tests {
             respect_platform_profile: true,
             rtd3_aware: true,
             game_util_threshold: 75,
+            dec_util_threshold: 70,
+            dec_enter_ms: 0,
+            dec_exit_ms: 15000,
+            dec_check_ms: 250,
             game_enter_ms: 3000,
             game_exit_threshold: 30,
             game_exit_ms: 2000,
@@ -433,5 +544,108 @@ mod tests {
         assert_eq!(g.on_gpu_util(5000, 10, &c), Action::None);
         assert_eq!(g.on_gpu_util(7000, 10, &c), Action::None);
         assert_eq!(g.state(), State::Idle);
+    }
+
+    #[test]
+    fn sticky_mem_policy_tracks_active_ac_and_flat_desktop() {
+        let mut c = cfg();
+        c.mem_flat_desktop = true;
+        let mut g = Governor::new();
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Flat); // Idle on AC
+        assert_eq!(g.on_boost(0, None, &c), Action::ApplyBoost);
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Flat); // Boosted desktop
+        assert_eq!(
+            g.set_environment(100, Some(false), false, false, &c),
+            Action::ReleaseBoost
+        );
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Off); // Battery
+        assert_eq!(
+            g.set_environment(200, Some(true), true, false, &c),
+            Action::None
+        );
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Off); // Quiet/low-power
+        assert_eq!(
+            g.set_environment(300, Some(true), false, false, &c),
+            Action::None
+        );
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Flat); // Back on AC
+        assert_eq!(g.on_sleep(400, &c), Action::None);
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Off); // Sleeping
+        assert_eq!(g.on_wake(500, &c), Action::None);
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Off); // ResumeGuard
+        assert_eq!(g.tick(5000, &c), Action::None);
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Flat); // Guard elapsed
+        assert_eq!(g.set_game_explicit(5100, true, &c), Action::None);
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Off); // Full unlock in games/video
+        c.mem_flat_desktop = false;
+        assert_eq!(g.set_game_explicit(5200, false, &c), Action::None);
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Full);
+    }
+
+    #[test]
+    fn nvdec_saturation_triggers_auto_passthrough() {
+        let mut c = cfg();
+        c.mem_flat_desktop = true;
+        let mut g = Governor::new();
+        assert_eq!(g.on_boost(0, None, &c), Action::ApplyBoost);
+        // 8K YouTube: unlocks IMMEDIATELY on first high NVDEC poll (dec_enter_ms = 0).
+        assert_eq!(g.on_dec_util(1000, 99, &c), Action::ReleaseBoost);
+        assert_eq!(g.state(), State::Paused(PauseReason::GameAuto));
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Off);
+        // Brief 10s pause stays unlocked (dec_exit_ms = 15000) -> 0ms flicker on resume.
+        assert_eq!(g.on_dec_util(2000, 0, &c), Action::None);
+        assert_eq!(g.on_dec_util(12000, 0, &c), Action::None);
+        assert_eq!(g.state(), State::Paused(PauseReason::GameAuto));
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Off);
+        // After 15s idle NVDEC, returns smoothly to flat desktop.
+        assert_eq!(g.on_dec_util(17100, 0, &c), Action::None);
+        assert_eq!(g.state(), State::Idle);
+        assert_eq!(g.sticky_mem_target(&c), StickyMemTarget::Flat);
+    }
+
+    #[test]
+    fn sticky_powermizer_tracks_ac_sleep_and_idle_timeout() {
+        let mut c = cfg();
+        c.powermizer_sticky = true;
+        c.powermizer_idle_ms = 300_000;
+        let mut g = Governor::new();
+        assert!(g.sticky_powermizer_max(0, &c));
+        assert!(g.sticky_powermizer_max(299_000, &c));
+        // Walk away for 5 min -> drops to adaptive (P8, fans rest).
+        assert!(!g.sticky_powermizer_max(300_000, &c));
+        // Watching a movie (no mouse/kbd, keepalive calls mark_active) -> stays max perf.
+        g.mark_active(310_000);
+        assert!(g.sticky_powermizer_max(400_000, &c));
+        assert!(!g.sticky_powermizer_max(610_000, &c));
+        // Touching mouse/kbd wakes immediately.
+        let _ = g.on_boost(611_000, None, &c);
+        assert!(g.sticky_powermizer_max(611_000, &c));
+        // GameMode always stays max perf regardless of idle timer.
+        assert_eq!(g.set_game_explicit(1_000_000, true, &c), Action::ReleaseBoost);
+        assert!(g.sticky_powermizer_max(1_500_000, &c));
+        assert_eq!(g.set_game_explicit(1_500_100, false, &c), Action::None);
+        // Battery / quiet / sleep drop immediately.
+        assert_eq!(
+            g.set_environment(1_500_200, Some(false), false, false, &c),
+            Action::None
+        );
+        assert!(!g.sticky_powermizer_max(1_500_200, &c));
+        assert_eq!(
+            g.set_environment(1_500_300, Some(true), true, false, &c),
+            Action::None
+        );
+        assert!(!g.sticky_powermizer_max(1_500_300, &c));
+        assert_eq!(
+            g.set_environment(1_500_400, Some(true), false, false, &c),
+            Action::None
+        );
+        let _ = g.on_boost(1_500_400, None, &c);
+        assert!(g.sticky_powermizer_max(1_500_400, &c));
+        assert_eq!(g.on_sleep(1_500_500, &c), Action::ReleaseBoost);
+        assert!(!g.sticky_powermizer_max(1_500_500, &c));
+        assert_eq!(g.on_wake(1_500_600, &c), Action::None);
+        assert!(!g.sticky_powermizer_max(1_500_600, &c)); // resume guard
+        assert_eq!(g.tick(1_505_000, &c), Action::None);
+        assert!(g.sticky_powermizer_max(1_505_000, &c));
     }
 }

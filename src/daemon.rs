@@ -3,7 +3,7 @@
 //! switch-latency percentiles.
 
 use crate::config::{ActuationMode, Config};
-use crate::governor::{Action, Governor, State};
+use crate::governor::{Action, Governor, State, StickyMemTarget};
 use crate::nvml::{Nvml, NvmlDevice, PowerMizerMode};
 use crate::sysinfo;
 use std::collections::VecDeque;
@@ -76,7 +76,12 @@ unsafe impl Sync for SharedDev {}
 struct WorkerShared {
     /// Latest desired boost transition (coalesced — stale transitions dropped).
     desired: Option<(bool, String)>,
+    /// Independent target for `mem_sticky` VRAM lock (prevents #1248 mclk toggling).
+    desired_mem: Option<StickyMemTarget>,
+    /// Independent target for `powermizer_sticky` (`true` = PREFER_MAX_PERF, `false` = idle).
+    desired_pm: Option<bool>,
     shutdown: bool,
+    mem_state: StickyMemTarget,
     last_switch_us: u64,
     samples_us: VecDeque<u64>,
     last_error: Option<String>,
@@ -86,6 +91,8 @@ struct WorkerCtx {
     nvml: Arc<Nvml>,
     dev: SharedDev,
     mode: ResolvedMode,
+    mem_sticky: bool,
+    pm_sticky: bool,
     gpu_min: u32,
     gpu_max: u32,
     mem_min: u32,
@@ -96,6 +103,7 @@ struct WorkerCtx {
     applied_pm: bool,
     applied_gpu: bool,
     applied_mem: bool,
+    sticky_state: StickyMemTarget,
     dry_run_boosted: bool,
 }
 
@@ -109,19 +117,24 @@ impl WorkerCtx {
         }
         let mut errs = Vec::new();
         let dev = self.dev.0;
-        let do_pm = matches!(
-            self.mode,
-            ResolvedMode::PowerMizer | ResolvedMode::PowerMizerAndMem | ResolvedMode::Combo
-        );
+        let do_pm = !self.pm_sticky
+            && matches!(
+                self.mode,
+                ResolvedMode::PowerMizer | ResolvedMode::PowerMizerAndMem | ResolvedMode::Combo
+            );
         let do_gpu = matches!(
             self.mode,
             ResolvedMode::GpuClock | ResolvedMode::GpuAndMem | ResolvedMode::Combo
         );
-        let do_mem = matches!(
-            self.mode,
-            ResolvedMode::MemClock | ResolvedMode::GpuAndMem | ResolvedMode::PowerMizerAndMem
-        );
+        let do_mem = !self.mem_sticky
+            && matches!(
+                self.mode,
+                ResolvedMode::MemClock | ResolvedMode::GpuAndMem | ResolvedMode::PowerMizerAndMem
+            );
 
+        if !do_pm && !do_gpu && !do_mem {
+            return (0, None);
+        }
         if do_pm {
             match self.nvml.set_powermizer(dev, PowerMizerMode::PreferMaxPerf) {
                 Ok(()) => self.applied_pm = true,
@@ -172,7 +185,7 @@ impl WorkerCtx {
         }
         let dev = self.dev.0;
         let mut errs = Vec::new();
-        if self.applied_mem {
+        if !self.mem_sticky && self.applied_mem {
             match self.nvml.reset_mem_locked_clocks(dev) {
                 Ok(()) => self.applied_mem = false,
                 Err(e) => errs.push(e.to_string()),
@@ -184,7 +197,7 @@ impl WorkerCtx {
                 Err(e) => errs.push(e.to_string()),
             }
         }
-        if self.applied_pm {
+        if !self.pm_sticky && self.applied_pm {
             let target = self.original_pm.unwrap_or(self.idle_pm);
             match self.nvml.set_powermizer(dev, target) {
                 Ok(()) => self.applied_pm = false,
@@ -201,6 +214,79 @@ impl WorkerCtx {
         };
         Some((us, err))
     }
+
+    fn set_sticky_mem(&mut self, target: StickyMemTarget) -> Option<(u64, Option<String>)> {
+        let t0 = Instant::now();
+        if target == self.sticky_state {
+            return None;
+        }
+        let max_for = |t: StickyMemTarget| match t {
+            StickyMemTarget::Flat => self.mem_min,
+            StickyMemTarget::Full => self.mem_max,
+            StickyMemTarget::Off => 0,
+        };
+        if self.dry_run {
+            self.sticky_state = target;
+            match target {
+                StickyMemTarget::Off => eprintln!("[dry-run] STICKY_MEM=off"),
+                t => eprintln!(
+                    "[dry-run] STICKY_MEM={} ({}-{} MHz)",
+                    t.as_str(),
+                    self.mem_min,
+                    max_for(t)
+                ),
+            }
+            return Some((t0.elapsed().as_micros() as u64, None));
+        }
+        let res = match target {
+            StickyMemTarget::Off => self.nvml.reset_mem_locked_clocks(self.dev.0),
+            t => self
+                .nvml
+                .set_mem_locked_clocks(self.dev.0, self.mem_min, max_for(t)),
+        };
+        let us = t0.elapsed().as_micros() as u64;
+        match res {
+            Ok(()) => {
+                self.sticky_state = target;
+                self.applied_mem = target != StickyMemTarget::Off;
+                Some((us, None))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!("WARN sticky mem (target={}) failed: {msg}", target.as_str());
+                Some((us, Some(msg)))
+            }
+        }
+    }
+    fn set_sticky_pm(&mut self, max_perf: bool) -> Option<(u64, Option<String>)> {
+        let t0 = Instant::now();
+        if max_perf == self.applied_pm {
+            return None;
+        }
+        let target = if max_perf {
+            PowerMizerMode::PreferMaxPerf
+        } else {
+            self.original_pm.unwrap_or(self.idle_pm)
+        };
+        if self.dry_run {
+            self.applied_pm = max_perf;
+            eprintln!("[dry-run] STICKY_PM={}", target.as_str());
+            return Some((t0.elapsed().as_micros() as u64, None));
+        }
+        let res = self.nvml.set_powermizer(self.dev.0, target);
+        let us = t0.elapsed().as_micros() as u64;
+        match res {
+            Ok(()) => {
+                self.applied_pm = max_perf;
+                Some((us, None))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!("WARN sticky pm (target={}) failed: {msg}", target.as_str());
+                Some((us, Some(msg)))
+            }
+        }
+    }
 }
 
 fn spawn_worker(
@@ -210,20 +296,47 @@ fn spawn_worker(
     thread::spawn(move || {
         let (lock, cv) = &*shared;
         loop {
-            let item = {
+            let (pm_cmd, mem_cmd, boost_cmd) = {
                 let mut st = lock.lock().unwrap();
-                while st.desired.is_none() && !st.shutdown {
+                while st.desired.is_none()
+                    && st.desired_mem.is_none()
+                    && st.desired_pm.is_none()
+                    && !st.shutdown
+                {
                     st = cv.wait(st).unwrap();
                 }
-                if let Some(cmd) = st.desired.take() {
-                    Some(cmd)
-                } else if st.shutdown {
+                let p = st.desired_pm.take();
+                let m = st.desired_mem.take();
+                let b = st.desired.take();
+                if p.is_none() && m.is_none() && b.is_none() && st.shutdown {
                     break;
-                } else {
-                    None
                 }
+                (p, m, b)
             };
-            if let Some((boost, reason)) = item {
+            if let Some(max_perf) = pm_cmd {
+                if let Some((us, err)) = ctx.set_sticky_pm(max_perf) {
+                    let mut st = lock.lock().unwrap();
+                    st.last_switch_us = us;
+                    if st.samples_us.len() >= MAX_SWITCH_SAMPLES {
+                        st.samples_us.pop_front();
+                    }
+                    st.samples_us.push_back(us);
+                    st.last_error = err;
+                }
+            }
+            if let Some(target) = mem_cmd {
+                if let Some((us, err)) = ctx.set_sticky_mem(target) {
+                    let mut st = lock.lock().unwrap();
+                    st.mem_state = ctx.sticky_state;
+                    st.last_switch_us = us;
+                    if st.samples_us.len() >= MAX_SWITCH_SAMPLES {
+                        st.samples_us.pop_front();
+                    }
+                    st.samples_us.push_back(us);
+                    st.last_error = err;
+                }
+            }
+            if let Some((boost, reason)) = boost_cmd {
                 let res = if boost {
                     Some(ctx.apply(&reason))
                 } else {
@@ -231,6 +344,7 @@ fn spawn_worker(
                 };
                 if let Some((us, err)) = res {
                     let mut st = lock.lock().unwrap();
+                    st.mem_state = ctx.sticky_state;
                     st.last_switch_us = us;
                     if st.samples_us.len() >= MAX_SWITCH_SAMPLES {
                         st.samples_us.pop_front();
@@ -241,7 +355,27 @@ fn spawn_worker(
             }
         }
         let _ = ctx.release("shutdown");
+        if ctx.mem_sticky {
+            let _ = ctx.set_sticky_mem(StickyMemTarget::Off);
+        }
+        if ctx.pm_sticky {
+            let _ = ctx.set_sticky_pm(false);
+        }
     })
+}
+
+fn enqueue_pm(shared: &(Mutex<WorkerShared>, Condvar), max_perf: bool) {
+    let (lock, cv) = shared;
+    let mut st = lock.lock().unwrap();
+    st.desired_pm = Some(max_perf);
+    cv.notify_one();
+}
+
+fn enqueue_mem(shared: &(Mutex<WorkerShared>, Condvar), target: StickyMemTarget) {
+    let (lock, cv) = shared;
+    let mut st = lock.lock().unwrap();
+    st.desired_mem = Some(target);
+    cv.notify_one();
 }
 
 fn enqueue_action(shared: &(Mutex<WorkerShared>, Condvar), action: Action, reason: &str) {
@@ -437,10 +571,24 @@ pub fn run(cfg: Config, dry_run: bool) -> Result<(), String> {
         None => None,
     };
 
+    let uses_mem = matches!(
+        mode,
+        ResolvedMode::MemClock | ResolvedMode::GpuAndMem | ResolvedMode::PowerMizerAndMem
+    );
+    let uses_pm = matches!(
+        mode,
+        ResolvedMode::PowerMizer | ResolvedMode::PowerMizerAndMem | ResolvedMode::Combo
+    );
+    let pm_sticky = cfg.powermizer_sticky && uses_pm;
+    let mem_sticky = cfg.mem_sticky && uses_mem;
+
     let shared = Arc::new((
         Mutex::new(WorkerShared {
             desired: None,
+            desired_mem: None,
+            desired_pm: None,
             shutdown: false,
+            mem_state: StickyMemTarget::Off,
             last_switch_us: 0,
             samples_us: VecDeque::with_capacity(MAX_SWITCH_SAMPLES),
             last_error: None,
@@ -453,6 +601,8 @@ pub fn run(cfg: Config, dry_run: bool) -> Result<(), String> {
             nvml: Arc::clone(&nvml),
             dev: SharedDev(dev),
             mode,
+            mem_sticky,
+            pm_sticky,
             gpu_min,
             gpu_max,
             mem_min,
@@ -463,15 +613,17 @@ pub fn run(cfg: Config, dry_run: bool) -> Result<(), String> {
             applied_pm: false,
             applied_gpu: false,
             applied_mem: false,
+            sticky_state: StickyMemTarget::Off,
             dry_run_boosted: false,
         },
     );
 
     eprintln!(
-        "nvboostd v{} started: gpu=\"{gpu_name}\" pci={} mode={} clocks=gpu:{gpu_min}-{gpu_max}/mem:{mem_min}-{mem_max} dry_run={dry_run} sock={} boost_sock={} hold_ms={} min_boost_ms={} cooldown_ms={} rtd3_aware={} on_battery={}",
+        "nvboostd v{} started: gpu=\"{gpu_name}\" pci={} mode={} pm_sticky={pm_sticky} mem_sticky={mem_sticky} mem_flat_desktop={} clocks=gpu:{gpu_min}-{gpu_max}/mem:{mem_min}-{mem_max} dry_run={dry_run} sock={} boost_sock={} hold_ms={} min_boost_ms={} cooldown_ms={} rtd3_aware={} on_battery={}",
         env!("CARGO_PKG_VERSION"),
         pci_bdf.as_deref().unwrap_or("?"),
         mode.as_str(),
+        cfg.mem_flat_desktop,
         cfg.socket_path,
         cfg.boost_socket_path.as_deref().unwrap_or("none"),
         cfg.hold_ms,
@@ -486,6 +638,8 @@ pub fn run(cfg: Config, dry_run: bool) -> Result<(), String> {
     let mut gov = Governor::new();
     let mut last_env_check: u64 = 0;
     let mut last_game_check: u64 = 0;
+    let mut last_dec_check: u64 = 0;
+    let mut last_keepalive_check: u64 = 0;
     let mut last_sleep_offset = sysinfo::sleep_offset_ms();
     let mut cached_ac = sysinfo::is_on_ac();
     let mut cached_profile = sysinfo::platform_profile();
@@ -493,8 +647,20 @@ pub fn run(cfg: Config, dry_run: bool) -> Result<(), String> {
         .as_deref()
         .map(sysinfo::is_pci_suspended)
         .unwrap_or(false);
+    let mut last_sticky_mem: Option<StickyMemTarget> = None;
+    let mut last_sticky_pm: Option<bool> = None;
     let init_ps = sysinfo::is_powersave_profile(cached_profile.as_deref());
     let _ = gov.set_environment(now_ms(), cached_ac, init_ps, cached_suspended, &cfg);
+    if mem_sticky {
+        let want = gov.sticky_mem_target(&cfg);
+        enqueue_mem(&shared, want);
+        last_sticky_mem = Some(want);
+    }
+    if pm_sticky {
+        let want = gov.sticky_powermizer_max(now_ms(), &cfg);
+        enqueue_pm(&shared, want);
+        last_sticky_pm = Some(want);
+    }
 
     while RUNNING.load(Ordering::SeqCst) {
         let t = now_ms();
@@ -528,22 +694,102 @@ pub fn run(cfg: Config, dry_run: bool) -> Result<(), String> {
         }
 
         // RTD3 D3cold guard: NEVER poll NVML if the PCI device is runtime-suspended!
-        if cfg.game_check_ms > 0
+        let gpu_awake = !(cfg.rtd3_aware && cached_suspended);
+        if gpu_awake
+            && cfg.dec_check_ms > 0
+            && cfg.dec_util_threshold > 0
+            && t.saturating_sub(last_dec_check) >= cfg.dec_check_ms
+        {
+            last_dec_check = t;
+            if let Some(d) = nvml.decoder_util(dev) {
+                let prev = gov.state();
+                let a = gov.on_dec_util(t, d, &cfg);
+                if gov.state() != prev {
+                    eprintln!(
+                        "INFO: nvdec-passthrough {} -> {} (dec={d}%)",
+                        state_str(prev),
+                        state_str(gov.state()),
+                    );
+                }
+                enqueue_action(&shared, a, "nvdec-passthrough");
+            }
+        }
+        if gpu_awake
+            && cfg.game_check_ms > 0
             && cfg.game_util_threshold > 0
-            && !(cfg.rtd3_aware && cached_suspended)
             && t.saturating_sub(last_game_check) >= cfg.game_check_ms
         {
             last_game_check = t;
             if let Some(u) = nvml.gpu_util(dev) {
+                let prev = gov.state();
                 let a = gov.on_gpu_util(t, u, &cfg);
+                if gov.state() != prev {
+                    eprintln!(
+                        "INFO: game-passthrough {} -> {} (gpu={u}%)",
+                        state_str(prev),
+                        state_str(gov.state()),
+                    );
+                }
                 enqueue_action(&shared, a, "game-passthrough");
             }
         }
 
         let a = gov.tick(t, &cfg);
         enqueue_action(&shared, a, "timer");
+        if mem_sticky {
+            let want = gov.sticky_mem_target(&cfg);
+            if last_sticky_mem != Some(want) {
+                eprintln!(
+                    "INFO: sticky_mem -> {} (state={})",
+                    want.as_str(),
+                    state_str(gov.state())
+                );
+                enqueue_mem(&shared, want);
+                last_sticky_mem = Some(want);
+            }
+        }
+        // Activity keepalive for `powermizer_sticky` + `powermizer_idle_ms`:
+        // movies (`dec >= keepalive_dec_pct`) and games/compute (`gpu >= keepalive_gpu_pct`)
+        // keep PREFER_MAX_PERF alive even with zero mouse/keyboard input!
+        if gpu_awake
+            && pm_sticky
+            && cfg.powermizer_idle_ms > 0
+            && (cfg.keepalive_gpu_pct > 0 || cfg.keepalive_dec_pct > 0)
+            && t.saturating_sub(last_keepalive_check) >= 2000
+        {
+            last_keepalive_check = t;
+            let gpu_busy = cfg.keepalive_gpu_pct > 0
+                && nvml
+                    .gpu_util(dev)
+                    .map(|u| u >= cfg.keepalive_gpu_pct)
+                    .unwrap_or(false);
+            let dec_busy = cfg.keepalive_dec_pct > 0
+                && nvml
+                    .decoder_util(dev)
+                    .map(|d| d >= cfg.keepalive_dec_pct)
+                    .unwrap_or(false);
+            if gpu_busy || dec_busy {
+                gov.mark_active(t);
+            }
+        }
+        if pm_sticky {
+            let want = gov.sticky_powermizer_max(t, &cfg);
+            if last_sticky_pm != Some(want) {
+                eprintln!(
+                    "INFO: sticky_pm -> {} (state={})",
+                    if want { "prefer-max-perf" } else { "adaptive" },
+                    state_str(gov.state())
+                );
+                enqueue_pm(&shared, want);
+                last_sticky_pm = Some(want);
+            }
+        }
 
-        let wait_ms = gov.next_timeout_ms(now_ms(), &cfg, 1000).clamp(10, 1000) as i32;
+        let mut poll_cap = 1000u64;
+        if gpu_awake && cfg.dec_check_ms > 0 && cfg.dec_util_threshold > 0 {
+            poll_cap = poll_cap.min(cfg.dec_check_ms);
+        }
+        let wait_ms = gov.next_timeout_ms(now_ms(), &cfg, poll_cap).clamp(10, 1000) as i32;
         let mut pfds = Vec::with_capacity(2);
         pfds.push(PollFd {
             fd: ctrl_listener.as_raw_fd(),
@@ -730,7 +976,7 @@ fn handle_client(
             format!("OK state={}\n", state_str(gov.state()))
         }
         "STATUS" => {
-            let (last_us, p50_us, p95_us, max_us, err) = {
+            let (last_us, p50_us, p95_us, max_us, mem_state, err) = {
                 let st = shared.0.lock().unwrap();
                 let (p50, p95, mx) = switch_percentiles(&st.samples_us);
                 (
@@ -738,6 +984,7 @@ fn handle_client(
                     p50,
                     p95,
                     mx,
+                    st.mem_state.as_str(),
                     st.last_error.clone().unwrap_or_else(|| "none".into()),
                 )
             };
@@ -748,9 +995,11 @@ fn handle_client(
             };
             if cfg.rtd3_aware && runtime_suspended {
                 format!(
-                    "state={} mode={} dry_run={} pci={} rtd3=suspended pstate=D3cold gr_mhz=0 mem_mhz=0 power=0.00W temp=? pcie=off powermizer=? ac={} profile={} boosts={} coalesced={} releases={} suppressed={} switch_last_us={} switch_p50_us={} switch_p95_us={} switch_max_us={} conflicts={} last_error={}\n",
+                    "state={} mode={} mem_sticky={} mem_locked={} dry_run={} pci={} rtd3=suspended pstate=D3cold gr_mhz=0 mem_mhz=0 vid_mhz=0 dec=0 power=0.00W temp=? pcie=off powermizer=? ac={} profile={} boosts={} coalesced={} releases={} suppressed={} switch_last_us={} switch_p50_us={} switch_p95_us={} switch_max_us={} conflicts={} last_error={}\n",
                     state_str(gov.state()),
                     mode.as_str(),
+                    cfg.mem_sticky,
+                    mem_state,
                     dry_run,
                     pci_bdf.unwrap_or("?"),
                     on_ac.map(|b| if b { "yes" } else { "no" }).unwrap_or("desktop"),
@@ -780,6 +1029,14 @@ fn handle_client(
                     .mem_mhz
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "?".into());
+                let vid = tel
+                    .video_mhz
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let dec = tel
+                    .dec_util
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
                 let pwr = tel
                     .power_mw
                     .map(|v| format!("{:.2}W", v as f64 / 1000.0))
@@ -798,14 +1055,18 @@ fn handle_client(
                     .map(PowerMizerMode::as_str)
                     .unwrap_or("?");
                 format!(
-                    "state={} mode={} dry_run={} pci={} rtd3=active pstate={} gr_mhz={} mem_mhz={} power={} temp={} pcie={} powermizer={} ac={} profile={} boosts={} coalesced={} releases={} suppressed={} switch_last_us={} switch_p50_us={} switch_p95_us={} switch_max_us={} conflicts={} last_error={}\n",
+                    "state={} mode={} mem_sticky={} mem_locked={} dry_run={} pci={} rtd3=active pstate={} gr_mhz={} mem_mhz={} vid_mhz={} dec={} power={} temp={} pcie={} powermizer={} ac={} profile={} boosts={} coalesced={} releases={} suppressed={} switch_last_us={} switch_p50_us={} switch_p95_us={} switch_max_us={} conflicts={} last_error={}\n",
                     state_str(gov.state()),
                     mode.as_str(),
+                    cfg.mem_sticky,
+                    mem_state,
                     dry_run,
                     pci_bdf.unwrap_or("?"),
                     pstate,
                     gr,
                     mem,
+                    vid,
+                    dec,
                     pwr,
                     temp,
                     pcie,
